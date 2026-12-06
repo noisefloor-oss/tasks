@@ -109,14 +109,36 @@ func validateRunReceipts(t *tx) error {
 		}
 	}
 
-	receiptRows, err := t.Query(`SELECT request_id FROM receipts WHERE kind=? ORDER BY request_id`, ReceiptKindRun)
+	var version int
+	if err := t.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return fmt.Errorf("read schema version for run receipt validation: %w", err)
+	}
+	if version >= runReceiptLineageSchemaVersion {
+		var nonRunAssociations int
+		if err := t.QueryRow(`SELECT COUNT(*) FROM receipts WHERE kind<>? AND run_id IS NOT NULL`, ReceiptKindRun).Scan(&nonRunAssociations); err != nil {
+			return fmt.Errorf("validate non-run receipt lineage: %w", err)
+		}
+		if nonRunAssociations != 0 {
+			return fmt.Errorf("non-run receipt has run lineage")
+		}
+	}
+	receiptQuery := `SELECT request_id,NULL AS run_id FROM receipts WHERE kind=? ORDER BY request_id`
+	if version >= runReceiptLineageSchemaVersion {
+		receiptQuery = `SELECT request_id,run_id FROM receipts WHERE kind=? ORDER BY request_id`
+	}
+	receiptRows, err := t.Query(receiptQuery, ReceiptKindRun)
 	if err != nil {
 		return fmt.Errorf("list run receipts for store validation: %w", err)
 	}
-	var requestIDs []string
+	type receiptRequest struct {
+		requestID string
+		runID     sql.NullInt64
+	}
+	var requests []receiptRequest
 	for receiptRows.Next() {
 		var requestID sql.NullString
-		if err := receiptRows.Scan(&requestID); err != nil {
+		var storedRunID sql.NullInt64
+		if err := receiptRows.Scan(&requestID, &storedRunID); err != nil {
 			receiptRows.Close()
 			return fmt.Errorf("read run receipt for store validation: %w", err)
 		}
@@ -124,15 +146,15 @@ func validateRunReceipts(t *tx) error {
 			receiptRows.Close()
 			return receiptIntegrityError(ReceiptKindRun)
 		}
-		requestIDs = append(requestIDs, requestID.String)
+		requests = append(requests, receiptRequest{requestID: requestID.String, runID: storedRunID})
 	}
 	if err := receiptRows.Err(); err != nil {
 		receiptRows.Close()
 		return fmt.Errorf("list run receipts for store validation: %w", err)
 	}
 	receiptRows.Close()
-	for _, requestID := range requestIDs {
-		receipt, err := t.findVerifiedReceipt(ReceiptKindRun, requestID)
+	for _, request := range requests {
+		receipt, err := t.findVerifiedReceipt(ReceiptKindRun, request.requestID)
 		if err != nil {
 			return err
 		}
@@ -140,8 +162,9 @@ func validateRunReceipts(t *tx) error {
 			return receiptIntegrityError(ReceiptKindRun)
 		}
 		runID, ok := receiptInt64(receipt["runId"])
-		if !ok || !runIDs[runID] {
-			return fmt.Errorf("validate run receipt %q: %w", requestID, receiptIntegrityError(ReceiptKindRun))
+		if !ok || !runIDs[runID] || (version >= runReceiptLineageSchemaVersion &&
+			(!request.runID.Valid || request.runID.Int64 != runID)) {
+			return fmt.Errorf("validate run receipt %q: %w", request.requestID, receiptIntegrityError(ReceiptKindRun))
 		}
 	}
 	return nil

@@ -193,11 +193,18 @@ func publishBundle(outputPath string, build func(payloadPath string) (*Manifest,
 }
 
 // CreateBackup snapshots the current authority into one §8.5 bundle at
-// outputPath. The snapshot goes through VACUUM INTO — SQLite's backup
-// interface — never a byte copy of the live main file, so the bundle is
-// consistent under concurrent writers. createdBy is the creating binary's
-// identity string ("noise-tasks <version>").
+// outputPath. The source passes integrity and foreign-key checks before the
+// snapshot, and the rebuilt payload is checked again. The snapshot goes through
+// VACUUM INTO — SQLite's backup interface — never a byte copy of the live main
+// file, so the bundle is consistent under concurrent writers. createdBy is the
+// creating binary's identity string ("noise-tasks <version>").
 func (d *DB) CreateBackup(outputPath, createdBy string) (*Manifest, error) {
+	if err := d.IntegrityCheck(); err != nil {
+		return nil, err
+	}
+	if err := d.ForeignKeyCheck(); err != nil {
+		return nil, err
+	}
 	return publishBundle(outputPath, func(payloadPath string) (*Manifest, error) {
 		// VACUUM INTO snapshots as of its own read transaction, and the source
 		// digest pass reads one deferred snapshot; a writer committing between
@@ -337,8 +344,8 @@ type schemaObject struct {
 const sqliteSequenceSQL = "CREATE TABLE sqlite_sequence(name,seq)"
 
 // schemaObjectsByVersion returns the exact binary-owned catalogs admitted for
-// released payload schemas. v2 through v5 are retained so old bundles can be
-// verified context-free; v6 is the current schema. Each admits both fresh and
+// released payload schemas. v2 through v6 are retained so old bundles can be
+// verified context-free; v7 is the current schema. Each admits both fresh and
 // v1-upgraded tasks-table SQL, whose record_extra column order differs.
 var schemaObjectsByVersion = sync.OnceValues(func() (map[int]map[string][]schemaObject, error) {
 	build := func(version int) (map[string][]schemaObject, error) {
@@ -353,6 +360,8 @@ var schemaObjectsByVersion = sync.OnceValues(func() (map[int]map[string][]schema
 		case worktreeSagaSchemaVersion:
 			freshDDL = schemaV5DDL
 		case externalLinkSchemaVersion:
+			freshDDL = schemaV6DDL
+		case runReceiptLineageSchemaVersion:
 			freshDDL = schemaDDL
 		default:
 			return nil, fmt.Errorf("build schema-v%d reference: unsupported version", version)
@@ -382,6 +391,9 @@ var schemaObjectsByVersion = sync.OnceValues(func() (map[int]map[string][]schema
 		}
 		if version >= externalLinkSchemaVersion {
 			steps = append(steps, upgradeV6DDL)
+		}
+		if version >= runReceiptLineageSchemaVersion {
+			steps = append(steps, upgradeV7DDL)
 		}
 		for _, q := range steps {
 			if _, err := upgraded.Exec(q); err != nil {
@@ -425,12 +437,17 @@ var schemaObjectsByVersion = sync.OnceValues(func() (map[int]map[string][]schema
 	if err != nil {
 		return nil, err
 	}
+	v7, err := build(runReceiptLineageSchemaVersion)
+	if err != nil {
+		return nil, err
+	}
 	return map[int]map[string][]schemaObject{
-		identitySchemaVersion:     v2,
-		orchestratorSchemaVersion: v3,
-		runSchemaVersion:          v4,
-		worktreeSagaSchemaVersion: v5,
-		externalLinkSchemaVersion: v6,
+		identitySchemaVersion:          v2,
+		orchestratorSchemaVersion:      v3,
+		runSchemaVersion:               v4,
+		worktreeSagaSchemaVersion:      v5,
+		externalLinkSchemaVersion:      v6,
+		runReceiptLineageSchemaVersion: v7,
 	}, nil
 })
 

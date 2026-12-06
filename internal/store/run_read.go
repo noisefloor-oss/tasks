@@ -187,8 +187,22 @@ func validateStoredRunInput(r runRequest, resultTag, resultTask string, resultRu
 	return nil
 }
 
+const runReceiptLineageRequestIDsQuery = `SELECT request_id FROM receipts
+	WHERE kind=? AND run_id=? ORDER BY created_at,receipt_id`
+
 func (t *tx) runReceiptRefs(lineage runReadLineage) ([]RunReceiptRef, error) {
-	rows, err := t.Query(`SELECT request_id FROM receipts WHERE kind=? ORDER BY created_at,receipt_id`, ReceiptKindRun)
+	var version int
+	if err := t.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return nil, fmt.Errorf("read schema version for run receipts: %w", err)
+	}
+	query := `SELECT request_id FROM receipts WHERE kind=? ORDER BY created_at,receipt_id`
+	args := []any{ReceiptKindRun}
+	indexedLineage := version >= runReceiptLineageSchemaVersion
+	if indexedLineage {
+		query = runReceiptLineageRequestIDsQuery
+		args = append(args, lineage.runID)
+	}
+	rows, err := t.Query(query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list run receipts: %w", err)
 	}
@@ -228,6 +242,9 @@ func (t *tx) runReceiptRefs(lineage runReadLineage) ([]RunReceiptRef, error) {
 			return nil, receiptIntegrityError(ReceiptKindRun)
 		}
 		if receiptRunID != lineage.runID {
+			if indexedLineage {
+				return nil, receiptIntegrityError(ReceiptKindRun)
+			}
 			continue
 		}
 		if err := validateStoredRunReceipt(t, receipt); err != nil {

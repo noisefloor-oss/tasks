@@ -387,6 +387,7 @@ func TestV6BackupVerifyRestoreExternalLink(t *testing.T) {
 	if _, err := source.AddTask("main", &Task{Title: "linked", Link: &link}); err != nil {
 		t.Fatal(err)
 	}
+	rewindStoreToV6(t, source)
 	var owner string
 	if err := source.db.QueryRow(`SELECT value FROM meta WHERE key='ownerBoundary'`).Scan(&owner); err != nil {
 		t.Fatal(err)
@@ -620,7 +621,7 @@ func TestBackupVerifyManifestTampering(t *testing.T) {
 			return []byte(strings.Replace(string(raw), `"semanticDigestVersion":1`, `"semanticDigestVersion":2`, 1))
 		},
 		"unsupported schema": func(t *testing.T, raw []byte) []byte {
-			return []byte(strings.Replace(string(raw), fmt.Sprintf(`"currentSchemaVersion":%d`, SchemaVersion), `"currentSchemaVersion":7`, 1))
+			return []byte(strings.Replace(string(raw), fmt.Sprintf(`"currentSchemaVersion":%d`, SchemaVersion), fmt.Sprintf(`"currentSchemaVersion":%d`, SchemaVersion+1), 1))
 		},
 		"zero current schema": func(t *testing.T, raw []byte) []byte {
 			return []byte(strings.Replace(string(raw), fmt.Sprintf(`"currentSchemaVersion":%d`, SchemaVersion), `"currentSchemaVersion":0`, 1))

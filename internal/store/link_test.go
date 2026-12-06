@@ -226,7 +226,7 @@ func buildV5Store(t *testing.T) (dir string, path string) {
 	return dir, path
 }
 
-func TestV5StoreUpgradesToV6PreservingTasks(t *testing.T) {
+func TestV5StoreUpgradesToV7PreservingTasks(t *testing.T) {
 	dir, path := buildV5Store(t)
 	db, err := Open(path)
 	if err != nil {
@@ -244,11 +244,11 @@ func TestV5StoreUpgradesToV6PreservingTasks(t *testing.T) {
 	if err := db.SetOwnerBoundary(dir); err != nil {
 		t.Fatal(err)
 	}
-	// First mutation upgrades transactionally to v6.
+	// First mutation upgrades transactionally to v7.
 	if err := db.SetLink("main", "1", *linkOf("github", "acme/widgets", 1), 4, nil); err != nil {
 		t.Fatalf("set-link upgrade mutation: %v", err)
 	}
-	if v, err := db.UserVersion(); err != nil || v != 6 {
+	if v, err := db.UserVersion(); err != nil || v != 7 {
 		t.Fatalf("user_version after mutation = %d, %v", v, err)
 	}
 	task, err = db.GetTask("main", "1")

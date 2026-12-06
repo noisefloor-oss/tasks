@@ -105,6 +105,83 @@ func TestGetRunAbsentAndReceiptCorruption(t *testing.T) {
 	}
 }
 
+func TestGetRunRejectsSelectedReceiptBodyCorruption(t *testing.T) {
+	db, runID := completedRunHistoryFixture(t)
+	if _, err := db.db.Exec(`UPDATE receipts SET body=replace(body,'"runId":','"runId": ')
+		WHERE kind='run' AND request_id='finish.history.succeeded'`); err != nil {
+		t.Fatal(err)
+	}
+	record, err := db.GetRun(runID)
+	if record != nil || !errors.As(err, new(*ReceiptIntegrityError)) {
+		t.Fatalf("selected receipt corruption = %+v, %v", record, err)
+	}
+	if err := db.ValidateStore(); err == nil {
+		t.Fatal("ValidateStore accepted selected receipt corruption")
+	}
+}
+
+func TestGetRunUsesIndexedRunReceiptLineage(t *testing.T) {
+	db, runID := completedRunHistoryFixture(t)
+	rows, err := db.db.Query(`EXPLAIN QUERY PLAN `+runReceiptLineageRequestIDsQuery, ReceiptKindRun, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	foundIndex := false
+	for rows.Next() {
+		var id, parent, notUsed int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(detail, "receipts_run_lineage") {
+			foundIndex = true
+		}
+		if strings.Contains(detail, "TEMP B-TREE") {
+			t.Fatalf("selected-run query sorts unrelated receipts: %s", detail)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !foundIndex {
+		t.Fatal("selected-run query does not use receipts_run_lineage")
+	}
+}
+
+func TestGetRunVerifiesOnlySelectedRunReceipts(t *testing.T) {
+	db, runID := completedRunHistoryFixture(t)
+	otherID := addTask(t, db, "main", "unrelated")
+	claim, _, _, err := db.AcquireClaim("main", otherID, "agent-b", 3600, "claim.unrelated")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _, err := db.StartRun("main", otherID, "agent-b", claim.Token, "run.unrelated", 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := db.GetRun(runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.Exec(`UPDATE receipts SET body=body||' ' WHERE kind='run' AND request_id='run.unrelated'`); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.GetRun(runID)
+	if err != nil {
+		t.Fatalf("selected run rejected unrelated receipt corruption: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("selected run output changed = %+v; want %+v", got, want)
+	}
+	if _, err := db.GetRun(other.RunID); !errors.As(err, new(*ReceiptIntegrityError)) {
+		t.Fatalf("corrupt unrelated run show = %v", err)
+	}
+	if err := db.ValidateStore(); err == nil {
+		t.Fatal("ValidateStore accepted unrelated receipt corruption")
+	}
+}
+
 func TestGetRunRequiresCreationReceiptCompleteness(t *testing.T) {
 	for _, requestID := range []string{"run.history", "retry.history"} {
 		t.Run(requestID, func(t *testing.T) {

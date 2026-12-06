@@ -45,8 +45,22 @@ func rewindStoreToV3(t *testing.T, db *DB) {
 	}
 }
 
+func rewindStoreToV6(t *testing.T, db *DB) {
+	t.Helper()
+	for _, q := range []string{
+		`DROP INDEX receipts_run_lineage`,
+		`ALTER TABLE receipts DROP COLUMN run_id`,
+		`PRAGMA user_version=6`,
+	} {
+		if _, err := db.db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+}
+
 func rewindStoreToV4(t *testing.T, db *DB) {
 	t.Helper()
+	rewindStoreToV6(t, db)
 	for _, q := range []string{
 		`DROP INDEX tasks_external_link`,
 		`ALTER TABLE tasks DROP COLUMN link_family`,
@@ -71,6 +85,7 @@ func rewindStoreToV4(t *testing.T, db *DB) {
 // a freshly created, empty test store, restoring the exact v5 catalog.
 func rewindStoreToV5(t *testing.T, db *DB) {
 	t.Helper()
+	rewindStoreToV6(t, db)
 	for _, q := range []string{
 		`DROP INDEX tasks_external_link`,
 		`ALTER TABLE tasks DROP COLUMN link_family`,

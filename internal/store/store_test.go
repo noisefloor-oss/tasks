@@ -133,6 +133,86 @@ func TestOpenTruncatedFailsClosed(t *testing.T) {
 	}
 }
 
+func TestOpenInteriorCorruptionDefersWholeDatabaseCheckToVerify(t *testing.T) {
+	db, path := newDB(t)
+	addTask(t, db, "main", "seed")
+	var pageSize int
+	if err := db.db.QueryRow(`PRAGMA page_size`).Scan(&pageSize); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[len(data)-pageSize] ^= 0xff
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, open := range map[string]func(string) (*DB, error){
+		"read-write": Open,
+		"read-only":  OpenReadOnly,
+	} {
+		t.Run(name, func(t *testing.T) {
+			opened, err := open(path)
+			if err != nil {
+				t.Fatalf("ordinary open reads the database header without a whole-database check: %v", err)
+			}
+			defer opened.Close()
+			if err := opened.ValidateStore(); err == nil {
+				t.Fatal("explicit verification accepted interior corruption")
+			}
+			bundle := filepath.Join(t.TempDir(), "corrupt.ntbackup")
+			if _, err := opened.CreateBackup(bundle, "test"); err == nil {
+				t.Fatal("backup creation accepted interior corruption")
+			}
+		})
+	}
+}
+
+func TestBackupRejectsCorruptSourceIndex(t *testing.T) {
+	db, path := newDB(t)
+	addTask(t, db, "main", "seed")
+	var pageSize, rootPage int
+	if err := db.db.QueryRow(`PRAGMA page_size`).Scan(&pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.db.QueryRow(`SELECT rootpage FROM sqlite_master WHERE name='receipts_request_id'`).Scan(&rootPage); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[(rootPage-1)*pageSize] ^= 0xff
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, open := range map[string]func(string) (*DB, error){
+		"read-write": Open,
+		"read-only":  OpenReadOnly,
+	} {
+		t.Run(name, func(t *testing.T) {
+			opened, err := open(path)
+			if err != nil {
+				t.Fatalf("ordinary open reads the database header without checking the index: %v", err)
+			}
+			defer opened.Close()
+			if err := opened.ValidateStore(); err == nil {
+				t.Fatal("explicit verification accepted a corrupt source index")
+			}
+			bundle := filepath.Join(t.TempDir(), "corrupt.ntbackup")
+			if _, err := opened.CreateBackup(bundle, "test"); err == nil {
+				t.Fatal("backup creation accepted a corrupt source index")
+			}
+			if _, err := os.Lstat(bundle); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("corrupt source published a backup bundle: %v", err)
+			}
+		})
+	}
+}
+
 func TestOpenFutureSchemaFailsClosed(t *testing.T) {
 	db, path := newDB(t)
 	if _, err := db.db.Exec(`PRAGMA user_version=99`); err != nil {

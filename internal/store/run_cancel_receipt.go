@@ -76,7 +76,7 @@ func writeCancelRunReceipt(t *tx, r runRequest, inputDigest string, task *Task, 
 	if actualSeq != seq {
 		return fmt.Errorf("run event sequence changed from %d to %d", seq, actualSeq)
 	}
-	_, err = t.insertReceipt(ReceiptKindRun, receiptID, r.requestID, receipt, committedAt)
+	_, err = t.insertRunReceipt(receiptID, r.requestID, receipt, committedAt, state.RunID)
 	return err
 }
 

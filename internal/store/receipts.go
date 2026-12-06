@@ -101,6 +101,23 @@ func receiptDigest(receipt map[string]any) (string, error) {
 // transaction (SPEC §8.4: no separate replay table; the receipt is written in
 // the same transaction as the effect).
 func (t *tx) insertReceipt(kind, receiptID, requestID string, receipt map[string]any, at string) (string, error) {
+	if kind == ReceiptKindRun {
+		return "", fmt.Errorf("record run receipt without run lineage")
+	}
+	return t.insertReceiptWithRunLineage(kind, receiptID, requestID, receipt, at, sql.NullInt64{})
+}
+
+func (t *tx) insertRunReceipt(receiptID, requestID string, receipt map[string]any, at string, runID int64) (string, error) {
+	receiptRunID, ok := receipt["runId"].(int64)
+	if !ok || runID <= 0 || receiptRunID != runID {
+		return "", receiptIntegrityError(ReceiptKindRun)
+	}
+	return t.insertReceiptWithRunLineage(ReceiptKindRun, receiptID, requestID, receipt, at,
+		sql.NullInt64{Int64: runID, Valid: true})
+}
+
+func (t *tx) insertReceiptWithRunLineage(kind, receiptID, requestID string, receipt map[string]any, at string,
+	runID sql.NullInt64) (string, error) {
 	digest, err := receiptDigest(receipt)
 	if err != nil {
 		return "", err
@@ -110,9 +127,9 @@ func (t *tx) insertReceipt(kind, receiptID, requestID string, receipt map[string
 	if err != nil {
 		return "", err
 	}
-	if _, err := t.Exec(`INSERT INTO receipts(kind, receipt_id, request_id, body, digest, created_at)
-		VALUES (?, ?, ?, ?, ?, ?)`,
-		kind, receiptID, nullString(requestID), string(body), digest, at); err != nil {
+	if _, err := t.Exec(`INSERT INTO receipts(kind, receipt_id, request_id, body, digest, created_at, run_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		kind, receiptID, nullString(requestID), string(body), digest, at, runID); err != nil {
 		return "", fmt.Errorf("record %s receipt: %w", kind, err)
 	}
 	return digest, nil

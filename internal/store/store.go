@@ -25,15 +25,17 @@ import (
 // PRAGMA user_version (SPEC §8.2). Version 2 added immutable identity and
 // receipts; version 3 adds the §9.2 plans, mappings, and assignments; version
 // 4 adds the §9.3 runs and attempts; version 5 adds recoverable worktree
-// sagas; version 6 adds the §1 external-link columns and their unique index.
-const SchemaVersion = 6
+// sagas; version 6 adds the §1 external-link columns and their unique index;
+// version 7 adds the indexed run-to-receipt lineage association.
+const SchemaVersion = 7
 
 const (
-	identitySchemaVersion     = 2
-	recordExtraSchemaVersion  = 2
-	orchestratorSchemaVersion = 3
-	runSchemaVersion          = 4
-	externalLinkSchemaVersion = 6
+	identitySchemaVersion          = 2
+	recordExtraSchemaVersion       = 2
+	orchestratorSchemaVersion      = 3
+	runSchemaVersion               = 4
+	externalLinkSchemaVersion      = 6
+	runReceiptLineageSchemaVersion = 7
 )
 
 // MaxRetainedEvents bounds the change-feed retention window (SPEC §8.4).
@@ -138,8 +140,9 @@ func sqliteURI(abs string) string {
 // created — not the lock file, not WAL sidecars — so inspection surfaces
 // (§2.4) cannot mutate a family they walk. The same fail-closed
 // regular-file and schema fences as Open apply. An actively mutating
-// store may be observed at its last checkpoint rather than failing; a
-// corrupt or unreadable database is an error, never a repair.
+// store may be observed at its last checkpoint rather than failing; an
+// invalid SQLite header or unreadable schema metadata is an error, never a
+// repair.
 func OpenReadOnly(path string) (*DB, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -306,8 +309,9 @@ func isBusy(err error) bool {
 	return strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "database is locked")
 }
 
-// checkReadable runs SQLite's own validation of the file and enforces the
-// schema-version fence (SPEC §8.2/§8.5).
+// checkReadable reads the database header and enforces the released-schema
+// fences. Whole-database integrity checks belong to explicit verification and
+// backup paths (SPEC §8.2/§8.5).
 func (d *DB) checkReadable() error {
 	var version int
 	if err := d.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
@@ -321,16 +325,6 @@ func (d *DB) checkReadable() error {
 	}
 	if version > SchemaVersion {
 		return &SchemaNewerError{}
-	}
-	var check string
-	if err := d.db.QueryRow("PRAGMA quick_check").Scan(&check); err != nil || check != "ok" {
-		if err != nil && isNotADatabase(err) {
-			return &NotSQLiteError{Path: d.path}
-		}
-		if err == nil {
-			return &NotSQLiteError{Path: d.path}
-		}
-		return fmt.Errorf("check task store %s: %w", d.path, err)
 	}
 	return nil
 }
@@ -546,11 +540,22 @@ CREATE UNIQUE INDEX IF NOT EXISTS tasks_external_link
 	WHERE link_family IS NOT NULL AND link_repository IS NOT NULL AND link_issue IS NOT NULL;
 `
 
-// schemaV5DDL is the exact v5 catalog (the schema written by the preceding
-// released binary), retained for mixed-version backup verification.
+// schemaV5DDL is the exact v5 catalog, retained for mixed-version backup
+// verification.
 const schemaV5DDL = schemaV2DDL + orchestratorSchemaDDL + runSchemaDDL + worktreeSagaSchemaDDL
 
-const schemaDDL = schemaV5DDL + externalLinkSchemaDDL
+const schemaV6DDL = schemaV5DDL + externalLinkSchemaDDL
+
+// runReceiptLineageSchemaDDL adds durable run membership independently of the
+// receipt body. The leading index columns serve selected-run reads without
+// scanning unrelated receipts or sorting their request ids.
+const runReceiptLineageSchemaDDL = `
+ALTER TABLE receipts ADD COLUMN run_id INTEGER;
+CREATE INDEX IF NOT EXISTS receipts_run_lineage
+	ON receipts(kind, run_id, created_at, receipt_id);
+`
+
+const schemaDDL = schemaV6DDL + runReceiptLineageSchemaDDL
 
 // Close closes the SQLite handle and only then releases the shared
 // maintenance lock.
@@ -636,7 +641,7 @@ func (d *DB) SetOwnerBoundary(owner string) error {
 	return nil
 }
 
-// maybeUpgrade applies the transactional v1→v2→v3→v4→v5→v6 migrations when the open
+// maybeUpgrade applies the transactional v1→v2→v3→v4→v5→v6→v7 migrations when the open
 // database predates this binary's schema (SPEC §8.2/§8.7: earlier releases'
 // databases are upgraded transactionally; the upgrade preserves tasks,
 // revisions, counters, milestones, claims, fencing values, and events). The
@@ -741,6 +746,30 @@ func (d *DB) maybeUpgrade(ownerBoundary string) error {
 			if _, err := t.Exec("PRAGMA user_version=6"); err != nil {
 				return fmt.Errorf("set task store schema version 6: %w", err)
 			}
+			version = externalLinkSchemaVersion
+		}
+		if version < runReceiptLineageSchemaVersion {
+			if err := validateRunReceipts(t); err != nil {
+				return fmt.Errorf("validate run receipts before schema v7: %w", err)
+			}
+			if _, err := t.Exec(upgradeV7DDL); err != nil {
+				return fmt.Errorf("upgrade task store schema v6 to v7: %w", err)
+			}
+			if _, err := t.Exec(`UPDATE receipts SET run_id=CAST(json_extract(body,'$.runId') AS INTEGER) WHERE kind=?`, ReceiptKindRun); err != nil {
+				return fmt.Errorf("backfill run receipt lineage: %w", err)
+			}
+			var invalidAssociations int
+			if err := t.QueryRow(`SELECT COUNT(*) FROM receipts WHERE
+				(kind=? AND (run_id IS NULL OR run_id != CAST(json_extract(body,'$.runId') AS INTEGER))) OR
+				(kind<>? AND run_id IS NOT NULL)`, ReceiptKindRun, ReceiptKindRun).Scan(&invalidAssociations); err != nil {
+				return fmt.Errorf("validate run receipt lineage backfill: %w", err)
+			}
+			if invalidAssociations != 0 {
+				return receiptIntegrityError(ReceiptKindRun)
+			}
+			if _, err := t.Exec("PRAGMA user_version=7"); err != nil {
+				return fmt.Errorf("set task store schema version 7: %w", err)
+			}
 		}
 		return t.appendEvent(Event{Kind: "schema", Action: "upgraded", At: nowUTC()})
 	})
@@ -776,6 +805,9 @@ const upgradeV5DDL = worktreeSagaSchemaDDL
 
 // upgradeV6DDL is the additive v5→v6 external-link schema migration.
 const upgradeV6DDL = externalLinkSchemaDDL
+
+// upgradeV7DDL is the additive v6→v7 run-receipt lineage schema migration.
+const upgradeV7DDL = runReceiptLineageSchemaDDL
 
 // useLegacyClaimAcquisitionIDs selects the deterministic claim-id derivation
 // required while privately upgrading an exact legacy-source v3 bundle. It
